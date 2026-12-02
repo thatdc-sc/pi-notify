@@ -228,7 +228,14 @@ function formatDuration(ms) {
 // ── Focus Tracking ──────────────────────────────────────────────────────────
 
 export function initialFocusState() {
-  return { focused: true, gotFocusEvent: false, unfocusedAt: undefined };
+  return {
+    focused: true,
+    gotFocusEvent: false,
+    unfocusedAt: undefined,
+    focusInCount: 0,
+    focusOutCount: 0,
+    lastFocusEventAt: undefined,
+  };
 }
 
 /**
@@ -245,6 +252,8 @@ export function scanFocusInput(data, state, now = Date.now()) {
       state.focused = true;
       state.gotFocusEvent = true;
       state.unfocusedAt = undefined;
+      state.focusInCount = (state.focusInCount || 0) + 1;
+      state.lastFocusEventAt = now;
       out += data.slice(last, i);
       last = i + 3;
       i += 2;
@@ -255,6 +264,8 @@ export function scanFocusInput(data, state, now = Date.now()) {
       }
       state.focused = false;
       state.gotFocusEvent = true;
+      state.focusOutCount = (state.focusOutCount || 0) + 1;
+      state.lastFocusEventAt = now;
       out += data.slice(last, i);
       last = i + 3;
       i += 2;
@@ -284,6 +295,33 @@ function writeTty(data) {
   } catch {
     /* best-effort */
   }
+}
+
+/**
+ * What a focus-aware notification does for a given focus reading: `true` (focused) keeps quiet,
+ * `false` (unfocused) and `null` (the terminal never reported focus) both notify.
+ */
+export function focusVerdict(isFocused) {
+  if (isFocused === true) return { send: false, label: "FOCUSED" };
+  if (isFocused === false) return { send: true, label: "UNFOCUSED" };
+  return { send: true, label: "UNKNOWN" };
+}
+
+/** Parse `/notify test [seconds]`: the delay in ms (0 = immediate), or undefined when the argument is invalid. */
+export function parseTestDelay(arg) {
+  const text = String(arg ?? "").trim();
+  if (text === "") return 0;
+  if (!/^\d{1,3}$/.test(text)) return undefined;
+  const seconds = Number(text);
+  return seconds >= 1 && seconds <= 120 ? seconds * 1000 : undefined;
+}
+
+/** One-line summary of the focus reports received so far, for `/notify check`. */
+export function describeFocusEvents(state, now = Date.now()) {
+  const total = (state.focusInCount || 0) + (state.focusOutCount || 0);
+  if (total === 0) return "none received";
+  const last = state.lastFocusEventAt === undefined ? "n/a" : `${Math.round((now - state.lastFocusEventAt) / 1000)}s ago`;
+  return `${state.focusInCount || 0} in / ${state.focusOutCount || 0} out (last: ${last})`;
 }
 
 // ── Extension Factory ───────────────────────────────────────────────────────
@@ -493,24 +531,42 @@ export default function notifyExtension(pi, opts = {}) {
   // ── Slash Command ─────────────────────────────────────────────────────────
 
   pi.registerCommand("notify", {
-    description: "Check focus state or trigger a test notification: /notify [check|test]",
+    description: "Check focus state or trigger a test notification: /notify [check|test [seconds]]",
     getArgumentCompletions: (prefix) => {
       const items = [
         { value: "check", label: "check", description: "Show current focus and configuration status" },
         { value: "test", label: "test", description: "Send an immediate test desktop notification" },
+        { value: "test 10", label: "test 10", description: "Focus-aware test: wait 10s, then notify only if the terminal is not focused" },
       ].filter((i) => i.value.startsWith(prefix));
       return items.length > 0 ? items : null;
     },
     handler: async (args, ctx) => {
       const action = (args || "").trim() || "check";
-      if (action === "test") {
+      if (action === "test" || action.startsWith("test ")) {
+        const delayMs = parseTestDelay(action.slice(4));
+        if (delayMs === undefined) {
+          ctx.ui?.notify?.("Usage: /notify test [seconds], with seconds from 1 to 120", "warning");
+          return;
+        }
         const backend = detectBackend();
-        fire("Pi Test", "Desktop notification and sound verified successfully!", "complete");
-        ctx.ui?.notify?.(`Test notification dispatched via [${backend}] backend.`, "info");
+        if (delayMs === 0) {
+          fire("Pi Test", "Desktop notification and sound verified successfully!", "complete");
+          ctx.ui?.notify?.(`Test notification dispatched via [${backend}] backend.`, "info");
+          return;
+        }
+        // Delayed test: the same decision a real question or completion takes, after the delay.
+        const seconds = delayMs / 1000;
+        ctx.ui?.notify?.(`Focus-aware test in ${seconds}s: switch to another window now to get the notification.`, "info");
+        setTimeout(async () => {
+          const verdict = cfg.focusAware ? focusVerdict(await getTerminalFocus()) : { send: true, label: "NOT CHECKED (focusAware is off)" };
+          if (verdict.send) fire("Pi Test", `Focus-aware test: terminal ${verdict.label}`, "complete");
+          const outcome = verdict.send ? `notification sent via [${backend}] backend` : "notification suppressed";
+          ctx.ui?.notify?.(`Focus-aware test after ${seconds}s: terminal ${verdict.label}, ${outcome}. Focus events: ${describeFocusEvents(focus)}.`, "info");
+        }, delayMs).unref?.();
         return;
       }
       if (action !== "check") {
-        ctx.ui?.notify?.("Usage: /notify [check|test]", "warning");
+        ctx.ui?.notify?.("Usage: /notify [check|test [seconds]]", "warning");
         return;
       }
 
@@ -518,7 +574,7 @@ export default function notifyExtension(pi, opts = {}) {
       const focusText = f === true ? "FOCUSED (quiet mode)" : f === false ? "UNFOCUSED (alert active)" : "UNKNOWN (fallback)";
       const awayText = focus.unfocusedAt ? `${Math.round((Date.now() - focus.unfocusedAt) / 1000)}s ago` : "n/a";
       const backend = detectBackend();
-      const statusMsg = `Backend: ${backend} | Focus: ${focusText} (away: ${awayText}) | focusAware: ${cfg.focusAware} | sound: ${cfg.sound}`;
+      const statusMsg = `Backend: ${backend} | Focus: ${focusText} (away: ${awayText}) | focus events: ${describeFocusEvents(focus)} | focusAware: ${cfg.focusAware} | sound: ${cfg.sound}`;
       ctx.ui?.notify?.(statusMsg, "info");
     },
   });

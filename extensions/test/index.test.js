@@ -6,6 +6,9 @@ import {
   resolveConfig,
   toastScript,
   toastEnv,
+  focusVerdict,
+  parseTestDelay,
+  describeFocusEvents,
   detectBackend,
 } from "../index.js";
 
@@ -87,4 +90,30 @@ test("detectBackend identifies windows on win32", () => {
   if (process.platform === "win32") {
     assert.equal(detectBackend(), "windows");
   }
+});
+
+test("scanFocusInput counts focus reports and records the last one", () => {
+  const state = initialFocusState();
+  assert.equal(describeFocusEvents(state), "none received");
+  scanFocusInput("\x1b[O", state, 1000);
+  scanFocusInput("\x1b[I", state, 3000);
+  scanFocusInput("\x1b[O", state, 5000);
+  assert.equal(state.focusOutCount, 2);
+  assert.equal(state.focusInCount, 1);
+  assert.equal(state.lastFocusEventAt, 5000);
+  assert.equal(describeFocusEvents(state, 9000), "1 in / 2 out (last: 4s ago)");
+});
+
+test("focusVerdict notifies unless the terminal is known to be focused", () => {
+  assert.deepEqual(focusVerdict(true), { send: false, label: "FOCUSED" });
+  assert.deepEqual(focusVerdict(false), { send: true, label: "UNFOCUSED" });
+  assert.deepEqual(focusVerdict(null), { send: true, label: "UNKNOWN" });
+});
+
+test("parseTestDelay accepts 1 to 120 seconds and rejects anything else", () => {
+  assert.equal(parseTestDelay(""), 0);
+  assert.equal(parseTestDelay(undefined), 0);
+  assert.equal(parseTestDelay(" 10"), 10000);
+  assert.equal(parseTestDelay("120"), 120000);
+  for (const bad of ["0", "121", "-5", "1.5", "abc", "10s"]) assert.equal(parseTestDelay(bad), undefined);
 });
