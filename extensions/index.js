@@ -277,6 +277,53 @@ export function scanFocusInput(data, state, now = Date.now()) {
   return out.length === 0 ? null : out;
 }
 
+/**
+ * PowerShell script that prints FOCUSED when the foreground window belongs to an ancestor of this
+ * process (the terminal application Pi runs in) and UNFOCUSED otherwise. It is a constant and
+ * contains no double quotes, so it survives being passed as a single `-Command` argument.
+ */
+export function foregroundScript() {
+  return [
+    "$q = [char]34",
+    "$sig = '[System.Runtime.InteropServices.DllImport(' + $q + 'user32.dll' + $q + ')] public static extern System.IntPtr GetForegroundWindow(); [System.Runtime.InteropServices.DllImport(' + $q + 'user32.dll' + $q + ')] public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint processId);'",
+    "Add-Type -MemberDefinition $sig -Name Win32 -Namespace PiNotifyFocus",
+    "[uint32]$fg = 0",
+    "[void][PiNotifyFocus.Win32]::GetWindowThreadProcessId([PiNotifyFocus.Win32]::GetForegroundWindow(), [ref]$fg)",
+    "$parents = @{}",
+    "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | ForEach-Object { $parents[[int]$_.ProcessId] = [int]$_.ParentProcessId }",
+    "$id = $PID",
+    "$chain = @()",
+    "while ($id -and $chain -notcontains $id) { $chain += $id; $id = $parents[$id] }",
+    "if ($chain -contains [int]$fg) { 'FOCUSED' } else { 'UNFOCUSED' }",
+  ].join("; ");
+}
+
+/** Read the output of `foregroundScript()`: true (focused), false (unfocused) or null (no answer). */
+export function parseForegroundOutput(stdout) {
+  const lines = String(stdout ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const last = lines[lines.length - 1];
+  if (last === "FOCUSED") return true;
+  if (last === "UNFOCUSED") return false;
+  return null;
+}
+
+/**
+ * Ask Windows whether the terminal application is in the foreground. Pi's fullscreen TUI consumes
+ * the DECSET 1004 focus reports before extensions see them, so on Windows this is the only
+ * reliable source there. Resolves to null when PowerShell fails or takes too long.
+ */
+export function windowsForegroundFocus() {
+  return new Promise((resolve) => {
+    try {
+      execFile("powershell.exe", ["-NoProfile", "-Command", foregroundScript()], { timeout: 8000 }, (err, out) => {
+        resolve(err ? null : parseForegroundOutput(out));
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 function tmuxFocused() {
   return new Promise((resolve) => {
     if (!process.env.TMUX) return resolve(null);
@@ -360,14 +407,28 @@ export default function notifyExtension(pi, opts = {}) {
   let errors = 0;
   let erroredThisTurn = false;
 
-  const getTerminalFocus = async () => {
-    if (focus.gotFocusEvent || hasTypedInput) return focus.focused;
+  const probeForeground = opts.foregroundFocus || (process.platform === "win32" ? windowsForegroundFocus : undefined);
+
+  /** The current focus reading and where it came from. `focused` is null when nothing can tell. */
+  const readFocus = async () => {
+    // Focus reports from the terminal are exact, when they reach us.
+    if (focus.gotFocusEvent) return { focused: focus.focused, source: "terminal focus reports" };
+    // Without them (Pi's fullscreen TUI consumes them), ask the OS where it is possible.
+    if (probeForeground) {
+      const foreground = await probeForeground();
+      if (foreground === true || foreground === false) return { focused: foreground, source: "foreground window" };
+      // The probe exists but gave no answer: treat focus as unknown, so the notification is sent.
+      return { focused: null, source: "foreground window (no answer)" };
+    }
+    if (hasTypedInput) return { focused: focus.focused, source: "typed input" };
     if (process.env.TMUX) {
       const tmux = await tmuxFocused();
-      if (tmux !== null) return tmux;
+      if (tmux !== null) return { focused: tmux, source: "tmux" };
     }
-    return null; // Unknown focus (e.g. unsupported terminal)
+    return { focused: null, source: "none" }; // Unknown focus (e.g. unsupported terminal)
   };
+
+  const getTerminalFocus = async () => (await readFocus()).focused;
 
   const fire = (title, body, eventKind) => {
     try {
@@ -558,10 +619,12 @@ export default function notifyExtension(pi, opts = {}) {
         const seconds = delayMs / 1000;
         ctx.ui?.notify?.(`Focus-aware test in ${seconds}s: switch to another window now to get the notification.`, "info");
         setTimeout(async () => {
-          const verdict = cfg.focusAware ? focusVerdict(await getTerminalFocus()) : { send: true, label: "NOT CHECKED (focusAware is off)" };
+          const reading = cfg.focusAware ? await readFocus() : undefined;
+          const verdict = reading ? focusVerdict(reading.focused) : { send: true, label: "NOT CHECKED (focusAware is off)" };
+          const source = reading ? ` Source: ${reading.source}.` : "";
           if (verdict.send) fire("Pi Test", `Focus-aware test: terminal ${verdict.label}`, "complete");
           const outcome = verdict.send ? `notification sent via [${backend}] backend` : "notification suppressed";
-          ctx.ui?.notify?.(`Focus-aware test after ${seconds}s: terminal ${verdict.label}, ${outcome}. Focus events: ${describeFocusEvents(focus)}.`, "info");
+          ctx.ui?.notify?.(`Focus-aware test after ${seconds}s: terminal ${verdict.label}, ${outcome}.${source} Focus events: ${describeFocusEvents(focus)}.`, "info");
         }, delayMs).unref?.();
         return;
       }
@@ -570,11 +633,12 @@ export default function notifyExtension(pi, opts = {}) {
         return;
       }
 
-      const f = await getTerminalFocus();
+      const reading = await readFocus();
+      const f = reading.focused;
       const focusText = f === true ? "FOCUSED (quiet mode)" : f === false ? "UNFOCUSED (alert active)" : "UNKNOWN (fallback)";
       const awayText = focus.unfocusedAt ? `${Math.round((Date.now() - focus.unfocusedAt) / 1000)}s ago` : "n/a";
       const backend = detectBackend();
-      const statusMsg = `Backend: ${backend} | Focus: ${focusText} (away: ${awayText}) | focus events: ${describeFocusEvents(focus)} | focusAware: ${cfg.focusAware} | sound: ${cfg.sound}`;
+      const statusMsg = `Backend: ${backend} | Focus: ${focusText} (away: ${awayText}) | source: ${reading.source} | focus events: ${describeFocusEvents(focus)} | focusAware: ${cfg.focusAware} | sound: ${cfg.sound}`;
       ctx.ui?.notify?.(statusMsg, "info");
     },
   });

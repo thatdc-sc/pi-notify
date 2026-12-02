@@ -9,6 +9,8 @@ import {
   focusVerdict,
   parseTestDelay,
   describeFocusEvents,
+  foregroundScript,
+  parseForegroundOutput,
   detectBackend,
 } from "../index.js";
 
@@ -116,4 +118,20 @@ test("parseTestDelay accepts 1 to 120 seconds and rejects anything else", () => 
   assert.equal(parseTestDelay(" 10"), 10000);
   assert.equal(parseTestDelay("120"), 120000);
   for (const bad of ["0", "121", "-5", "1.5", "abc", "10s"]) assert.equal(parseTestDelay(bad), undefined);
+});
+
+test("foregroundScript is a single line without double quotes", () => {
+  const script = foregroundScript();
+  assert.doesNotMatch(script, /["\r\n]/);
+  assert.match(script, /GetForegroundWindow/);
+  assert.match(script, /'FOCUSED'.*'UNFOCUSED'/);
+});
+
+test("parseForegroundOutput reads the last line and is null for anything else", () => {
+  assert.equal(parseForegroundOutput("FOCUSED\r\n"), true);
+  assert.equal(parseForegroundOutput("UNFOCUSED\n"), false);
+  assert.equal(parseForegroundOutput("WARNING: something\r\nUNFOCUSED\r\n"), false);
+  assert.equal(parseForegroundOutput(""), null);
+  assert.equal(parseForegroundOutput(undefined), null);
+  assert.equal(parseForegroundOutput("Add-Type : error"), null);
 });
