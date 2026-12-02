@@ -17,7 +17,8 @@
  *     "volume": 0.4,               // Sound volume (Linux paplay)
  *     "minWorkMs": 2000,           // Minimum work duration in ms before qualifying for completion notification
  *     "minAwayMs": 1000,           // Minimum unfocused time in ms before alerting (debounce switch)
- *     "alwaysNotifyOnError": true  // Always alert on errors even when focused
+ *     "alwaysNotifyOnError": true, // Always alert on errors even when focused
+ *     "clickSeconds": 20           // Windows: seconds the notification stays clickable; a click brings the terminal to the front (6 to 300)
  *   }
  */
 
@@ -38,6 +39,7 @@ const DEFAULTS = {
   minWorkMs: 2000,
   minAwayMs: 1000,
   alwaysNotifyOnError: true,
+  clickSeconds: 20,
 };
 
 /**
@@ -120,15 +122,55 @@ export function appleScriptEscape(str) {
 const TOAST_TITLE_ENV = "PI_NOTIFY_TITLE";
 const TOAST_BODY_ENV = "PI_NOTIFY_BODY";
 
+const TOAST_CLICK_ENV = "PI_NOTIFY_CLICK_SECONDS";
+
 /**
- * The PowerShell script that shows the balloon tip. It is a constant: the title and body are
- * read from environment variables and never become part of the script text. Interpolating them
- * into a single-quoted string is not safe, because PowerShell also accepts the typographic
- * quotes U+2018, U+2019, U+201A and U+201B as string delimiters, so text such as a prompt
- * title could close the string and run as code.
+ * The PowerShell script that shows the balloon tip, then waits for a click on it and brings the
+ * terminal window to the front (restoring it when minimised).
+ *
+ * It is a constant: the title, the body and the wait are read from environment variables and
+ * never become part of the script text. Interpolating text into a single-quoted string is not
+ * safe, because PowerShell also accepts the typographic quotes U+2018, U+2019, U+201A and U+201B
+ * as string delimiters, so text such as a prompt title could close the string and run as code.
+ * The script contains no double quotes, so it survives being passed as one `-Command` argument.
+ *
+ * The terminal window is the root owner of the console window; when that is not a visible window
+ * (older consoles), it is the main window of the nearest ancestor process that has one.
  */
 export function toastScript() {
-  return `[System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') > $null; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(5000, $env:${TOAST_TITLE_ENV}, $env:${TOAST_BODY_ENV}, 'Info'); Start-Sleep -Seconds 6; $n.Dispose()`;
+  const dll = (name) => `$d + '${name}' + $q + ')] public static extern `;
+  return [
+    "[System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') > $null",
+    "$n = New-Object System.Windows.Forms.NotifyIcon",
+    "$n.Icon = [System.Drawing.SystemIcons]::Information",
+    "$n.Visible = $true",
+    "$global:piClicked = $false",
+    "$n.add_BalloonTipClicked({ $global:piClicked = $true })",
+    `$n.ShowBalloonTip(5000, $env:${TOAST_TITLE_ENV}, $env:${TOAST_BODY_ENV}, 'Info')`,
+    "$q = [char]34",
+    "$d = '[System.Runtime.InteropServices.DllImport(' + $q",
+    "$sig = " + [
+      dll("kernel32.dll") + "System.IntPtr GetConsoleWindow(); '",
+      dll("user32.dll") + "System.IntPtr GetAncestor(System.IntPtr hWnd, uint flags); '",
+      dll("user32.dll") + "bool IsWindowVisible(System.IntPtr hWnd); '",
+      dll("user32.dll") + "bool IsIconic(System.IntPtr hWnd); '",
+      dll("user32.dll") + "bool ShowWindow(System.IntPtr hWnd, int cmd); '",
+      dll("user32.dll") + "bool SetForegroundWindow(System.IntPtr hWnd);'",
+    ].join(" + "),
+    "Add-Type -Namespace PiNotifyClick -Name Win32 -MemberDefinition $sig",
+    "$w = [PiNotifyClick.Win32]::GetAncestor([PiNotifyClick.Win32]::GetConsoleWindow(), 3)",
+    "if (-not [PiNotifyClick.Win32]::IsWindowVisible($w)) { $w = [System.IntPtr]::Zero; $parents = @{}; Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | ForEach-Object { $parents[[int]$_.ProcessId] = [int]$_.ParentProcessId }; $id = $parents[$PID]; $seen = @(); while ($id -and $seen -notcontains $id) { $seen += $id; $h = (Get-Process -Id $id -ErrorAction SilentlyContinue).MainWindowHandle; if ($h -and $h -ne 0) { $w = $h; break }; $id = $parents[$id] } }",
+    `$end = (Get-Date).AddSeconds([int]$env:${TOAST_CLICK_ENV})`,
+    "while (-not $global:piClicked -and (Get-Date) -lt $end) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 100 }",
+    "if ($global:piClicked -and $w -ne [System.IntPtr]::Zero) { if ([PiNotifyClick.Win32]::IsIconic($w)) { [void][PiNotifyClick.Win32]::ShowWindow($w, 9) }; [void][PiNotifyClick.Win32]::SetForegroundWindow($w) }",
+    "$n.Dispose()",
+  ].join("; ");
+}
+
+/** Seconds the Windows notification stays clickable: an integer from 6 to 300, 20 when not a number. */
+export function clickSeconds(value) {
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) ? Math.min(300, Math.max(6, n)) : 20;
 }
 
 /** Plain text for a balloon tip: no control characters, capped at the length Windows displays, never empty. */
@@ -137,11 +179,12 @@ function toastText(value, maxLength) {
   return text || " ";
 }
 
-/** The environment variables that carry the title and body to `toastScript()`. */
-export function toastEnv(title, body) {
+/** The environment variables that carry the title, the body and the click wait to `toastScript()`. */
+export function toastEnv(title, body, seconds) {
   return {
     [TOAST_TITLE_ENV]: toastText(title, 63),
     [TOAST_BODY_ENV]: toastText(body, 255),
+    [TOAST_CLICK_ENV]: String(clickSeconds(seconds)),
   };
 }
 
@@ -164,13 +207,17 @@ function notifyOSC99(title, body) {
   }
 }
 
-export function notify(title, body, backend = detectBackend()) {
+export function notify(title, body, backend = detectBackend(), options = {}) {
   switch (backend) {
-    case "windows":
+    case "windows": {
+      // The script stays alive while the notification is clickable, so the timeout covers that wait.
+      const seconds = clickSeconds(options.clickSeconds);
       run("powershell.exe", ["-NoProfile", "-Command", toastScript()], {
-        env: { ...process.env, ...toastEnv(title, body) },
+        env: { ...process.env, ...toastEnv(title, body, seconds) },
+        timeout: (seconds + 15) * 1000,
       });
       return;
+    }
     case "linux":
       run("notify-send", ["-a", "Pi", "--", String(title), String(body)]);
       return;
@@ -438,7 +485,7 @@ export default function notifyExtension(pi, opts = {}) {
       if (eventKind === "question" && !cfg.onQuestion) return;
 
       try {
-        doNotify(title, body);
+        doNotify(title, body, undefined, { clickSeconds: cfg.clickSeconds });
       } catch {
         /* best-effort */
       }
