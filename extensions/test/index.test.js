@@ -6,6 +6,7 @@ import {
   resolveConfig,
   toastScript,
   toastEnv,
+  clickSeconds,
   focusVerdict,
   parseTestDelay,
   describeFocusEvents,
@@ -78,7 +79,7 @@ test("toastScript never contains the title or body", () => {
 
 test("toastEnv carries the text unchanged, quotes included", () => {
   const env = toastEnv("Pi's Alert", "It\u2019s done");
-  assert.deepEqual(env, { PI_NOTIFY_TITLE: "Pi's Alert", PI_NOTIFY_BODY: "It\u2019s done" });
+  assert.deepEqual(env, { PI_NOTIFY_TITLE: "Pi's Alert", PI_NOTIFY_BODY: "It\u2019s done", PI_NOTIFY_CLICK_SECONDS: "20" });
 });
 
 test("toastEnv strips control characters, caps the length and is never empty", () => {
@@ -134,4 +135,22 @@ test("parseForegroundOutput reads the last line and is null for anything else", 
   assert.equal(parseForegroundOutput(""), null);
   assert.equal(parseForegroundOutput(undefined), null);
   assert.equal(parseForegroundOutput("Add-Type : error"), null);
+});
+
+test("toastScript is one line without double quotes and handles the click", () => {
+  const script = toastScript();
+  assert.doesNotMatch(script, /["\r\n]/);
+  assert.match(script, /add_BalloonTipClicked/);
+  assert.match(script, /SetForegroundWindow/);
+  assert.match(script, /\$env:PI_NOTIFY_CLICK_SECONDS/);
+});
+
+test("clickSeconds keeps the wait between 6 and 300 seconds", () => {
+  assert.equal(clickSeconds(undefined), 20);
+  assert.equal(clickSeconds("abc"), 20);
+  assert.equal(clickSeconds(0), 6);
+  assert.equal(clickSeconds(45), 45);
+  assert.equal(clickSeconds("30"), 30);
+  assert.equal(clickSeconds(100000), 300);
+  assert.equal(toastEnv("t", "b", 45).PI_NOTIFY_CLICK_SECONDS, "45");
 });
