@@ -101,9 +101,9 @@ export function detectBackend() {
   return backendCache;
 }
 
-function run(cmd, args) {
+function run(cmd, args, options = {}) {
   try {
-    execFile(cmd, args, { timeout: 6000 }, () => {});
+    execFile(cmd, args, { timeout: 6000, ...options }, () => {});
   } catch {
     /* best-effort */
   }
@@ -117,10 +117,32 @@ export function appleScriptEscape(str) {
   return String(str).replace(/["\\]/g, "\\$&");
 }
 
-export function toastScript(title, body) {
-  const t = String(title).replace(/'/g, "''");
-  const b = String(body).replace(/'/g, "''");
-  return `[System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') > $null; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(5000, '${t}', '${b}', 'Info'); Start-Sleep -Seconds 6; $n.Dispose()`;
+const TOAST_TITLE_ENV = "PI_NOTIFY_TITLE";
+const TOAST_BODY_ENV = "PI_NOTIFY_BODY";
+
+/**
+ * The PowerShell script that shows the balloon tip. It is a constant: the title and body are
+ * read from environment variables and never become part of the script text. Interpolating them
+ * into a single-quoted string is not safe, because PowerShell also accepts the typographic
+ * quotes U+2018, U+2019, U+201A and U+201B as string delimiters, so text such as a prompt
+ * title could close the string and run as code.
+ */
+export function toastScript() {
+  return `[System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') > $null; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(5000, $env:${TOAST_TITLE_ENV}, $env:${TOAST_BODY_ENV}, 'Info'); Start-Sleep -Seconds 6; $n.Dispose()`;
+}
+
+/** Plain text for a balloon tip: no control characters, capped at the length Windows displays, never empty. */
+function toastText(value, maxLength) {
+  const text = String(value).replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, maxLength);
+  return text || " ";
+}
+
+/** The environment variables that carry the title and body to `toastScript()`. */
+export function toastEnv(title, body) {
+  return {
+    [TOAST_TITLE_ENV]: toastText(title, 63),
+    [TOAST_BODY_ENV]: toastText(body, 255),
+  };
 }
 
 function notifyOSC777(title, body) {
@@ -145,7 +167,9 @@ function notifyOSC99(title, body) {
 export function notify(title, body, backend = detectBackend()) {
   switch (backend) {
     case "windows":
-      run("powershell.exe", ["-NoProfile", "-Command", toastScript(title, body)]);
+      run("powershell.exe", ["-NoProfile", "-Command", toastScript()], {
+        env: { ...process.env, ...toastEnv(title, body) },
+      });
       return;
     case "linux":
       run("notify-send", ["-a", "Pi", "--", String(title), String(body)]);

@@ -5,6 +5,7 @@ import {
   initialFocusState,
   resolveConfig,
   toastScript,
+  toastEnv,
   detectBackend,
 } from "../index.js";
 
@@ -62,11 +63,24 @@ test("scanFocusInput ignores normal text without focus sequences", () => {
   assert.equal(state.gotFocusEvent, false);
 });
 
-test("toastScript properly escapes single quotes", () => {
-  const script = toastScript("Pi's Alert", "It's done");
-  assert.match(script, /'Pi''s Alert'/);
-  assert.match(script, /'It''s done'/);
+test("toastScript never contains the title or body", () => {
+  const script = toastScript("Pi's Alert", "It\u2019s done'); Write-Output INJECTED; #");
+  assert.equal(script, toastScript());
+  assert.doesNotMatch(script, /Alert|done|INJECTED/);
+  assert.match(script, /\$env:PI_NOTIFY_TITLE, \$env:PI_NOTIFY_BODY/);
   assert.match(script, /System\.Windows\.Forms\.NotifyIcon/);
+});
+
+test("toastEnv carries the text unchanged, quotes included", () => {
+  const env = toastEnv("Pi's Alert", "It\u2019s done");
+  assert.deepEqual(env, { PI_NOTIFY_TITLE: "Pi's Alert", PI_NOTIFY_BODY: "It\u2019s done" });
+});
+
+test("toastEnv strips control characters, caps the length and is never empty", () => {
+  const env = toastEnv("a\nb\x00c", "x".repeat(1000));
+  assert.equal(env.PI_NOTIFY_TITLE, "a b c");
+  assert.equal(env.PI_NOTIFY_BODY.length, 255);
+  assert.equal(toastEnv("", "").PI_NOTIFY_BODY, " ");
 });
 
 test("detectBackend identifies windows on win32", () => {
